@@ -1159,6 +1159,17 @@ func SetHTTP2ReceiveWindows(perStream, perConnection int) {
 	xraysplithttp.SetHTTP2ReceiveWindows(perStream, perConnection)
 }
 
+// SetHTTP2MaxSendFrameSize limits the size, in bytes, of the HTTP/2 frames the
+// V2Ray HTTP/2 and XRay XHTTP (h2) transports send on connections made
+// afterwards. Each open stream holds a buffer of one frame, up to 512 KB with
+// a server that accepts frames that large. 16384 is the smallest size the
+// protocol has; a smaller value is raised to it. Zero removes the limit.
+// Process-wide.
+func SetHTTP2MaxSendFrameSize(size int) {
+	v2rayinternet.SetHTTP2MaxSendFrameSize(size)
+	xraysplithttp.SetHTTP2MaxSendFrameSize(size)
+}
+
 // SetHysteria2AuthSuffix makes every Hysteria2 client append the string
 // returned by suffix to its auth string each time it connects or reconnects.
 // nil removes the setting. Process-wide.
