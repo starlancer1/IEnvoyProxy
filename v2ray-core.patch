@@ -637,171 +637,41 @@ index 70195aa..a53691f 100644
  			Address:        simplifiedServer.Address,
  			UdpEnabled:     simplifiedServer.UdpEnabled,
  			PacketEncoding: simplifiedServer.PacketEncoding,
-diff --git a/transport/internet/gfvpn_http2_framesize.go b/transport/internet/gfvpn_http2_framesize.go
+diff --git a/transport/internet/gfvpn_http2_conn.go b/transport/internet/gfvpn_http2_conn.go
 new file mode 100644
-index 0000000..8e0e6b2
+index 0000000..53f819d
 --- /dev/null
-+++ b/transport/internet/gfvpn_http2_framesize.go
-@@ -0,0 +1,160 @@
++++ b/transport/internet/gfvpn_http2_conn.go
+@@ -0,0 +1,30 @@
 +package internet
 +
 +import (
-+	gotls "crypto/tls"
 +	"net"
 +	"sync/atomic"
 +)
 +
-+// #GFVPN: size of the frames the http/2 client sends.
-+//
-+// An http/2 server announces the largest frame it accepts
-+// (SETTINGS_MAX_FRAME_SIZE). For a request whose body has no known length,
-+// x/net/http2 allocates a buffer of that size, 512 KB at most, and keeps it
-+// until the request ends. Every stream of the http/2 transport
-+// (transport/internet/http) is such a request and lasts as long as the
-+// proxied connection. nginx announces 16 MB, so each connection an app has
-+// open through the tunnel holds 512 KB. That does not fit a process with a
-+// small memory budget (iOS Network Extension).
-+//
-+// x/net/http2 has no setting for the size of the frames it sends. The limit
-+// is therefore applied to what the client is told: the value in the server's
-+// SETTINGS frames is lowered as it is read from the connection. The client
-+// then sends smaller frames than the server accepts, which is always allowed.
++// #GFVPN: hook on the connections of the http/2 client transport.
 +
-+const (
-+	// The range the protocol allows for SETTINGS_MAX_FRAME_SIZE.
-+	http2MinMaxFrameSize = 1 << 14
-+	http2MaxMaxFrameSize = 1<<24 - 1
++var http2ConnHook atomic.Pointer[func(net.Conn) net.Conn]
 +
-+	http2FrameHeaderLen      = 9
-+	http2FrameSettings       = 0x4
-+	http2FlagSettingsAck     = 0x1
-+	http2SettingLen          = 6
-+	http2SettingMaxFrameSize = 0x5
-+)
-+
-+// http2SendFrameSize is the limit; zero is none.
-+var http2SendFrameSize atomic.Uint32
-+
-+// SetHTTP2MaxSendFrameSize limits the size, in bytes, of the frames sent on
-+// every http/2 connection dialled afterwards, and with it the buffer held per
-+// open stream. 16384 is the smallest value the protocol has; a smaller one is
-+// raised to it. Zero removes the limit: frames are as large as the server
-+// accepts. It is process-wide: all outbounds share it.
-+func SetHTTP2MaxSendFrameSize(size int) {
-+	switch {
-+	case size <= 0:
-+		size = 0
-+	case size < http2MinMaxFrameSize:
-+		size = http2MinMaxFrameSize
-+	case size > http2MaxMaxFrameSize:
-+		size = http2MaxMaxFrameSize
++// SetHTTP2ConnHook makes every connection dialled afterwards for the http/2
++// client transport pass through hook, which returns the connection to use.
++// nil removes the hook. It is process-wide: all outbounds share it.
++func SetHTTP2ConnHook(hook func(net.Conn) net.Conn) {
++	if hook == nil {
++		http2ConnHook.Store(nil)
++		return
 +	}
-+	http2SendFrameSize.Store(uint32(size))
++	http2ConnHook.Store(&hook)
 +}
 +
-+// LimitHTTP2SendFrameSize returns conn with the limit set by
-+// SetHTTP2MaxSendFrameSize applied, or conn itself if none is set. conn must
-+// be the client side of an http/2 connection on which nothing has been read
-+// yet; it is what DialTLSContext of the http/2 transport returns.
-+func LimitHTTP2SendFrameSize(conn net.Conn) net.Conn {
-+	size := http2SendFrameSize.Load()
-+	if size == 0 || conn == nil {
-+		return conn
++// HookHTTP2Conn returns conn as the hook set by SetHTTP2ConnHook returns it,
++// or conn itself if none is set.
++func HookHTTP2Conn(conn net.Conn) net.Conn {
++	if hook := http2ConnHook.Load(); hook != nil {
++		return (*hook)(conn)
 +	}
-+	limited := &http2FrameLimitConn{Conn: conn}
-+	limited.limit = [4]byte{byte(size >> 24), byte(size >> 16), byte(size >> 8), byte(size)}
-+	// x/net/http2 asks the connection for its TLS state this way.
-+	if stater, ok := conn.(interface{ ConnectionState() gotls.ConnectionState }); ok {
-+		return &http2FrameLimitTLSConn{http2FrameLimitConn: limited, stater: stater}
-+	}
-+	return limited
-+}
-+
-+// http2FrameLimitConn follows the frames read from the server and lowers
-+// SETTINGS_MAX_FRAME_SIZE in them to limit. Everything else passes unchanged.
-+// A frame, and a setting, may arrive split over any number of reads, so the
-+// position is kept between them. Read is not safe for concurrent use, which
-+// the http/2 client does not do.
-+type http2FrameLimitConn struct {
-+	net.Conn
-+	limit [4]byte // big-endian, as a setting's value is sent
-+
-+	header     [http2FrameHeaderLen]byte
-+	headerLen  int  // bytes of the current frame header seen so far
-+	payload    int  // payload bytes of the current frame not seen yet
-+	isSettings bool // the current frame carries settings
-+	offset     int  // position in that frame's payload
-+
-+	id      uint16 // identifier of the setting at offset
-+	larger  bool   // its value is above limit, from the bytes seen so far
-+	decided bool   // its value differs from limit in a byte seen so far
-+}
-+
-+func (c *http2FrameLimitConn) Read(p []byte) (int, error) {
-+	n, err := c.Conn.Read(p)
-+	b := p[:n]
-+	for len(b) > 0 {
-+		if c.payload == 0 {
-+			k := copy(c.header[c.headerLen:], b)
-+			c.headerLen += k
-+			b = b[k:]
-+			if c.headerLen < http2FrameHeaderLen {
-+				break
-+			}
-+			c.headerLen = 0
-+			c.payload = int(c.header[0])<<16 | int(c.header[1])<<8 | int(c.header[2])
-+			// An acknowledgement carries no settings.
-+			c.isSettings = c.header[3] == http2FrameSettings && c.header[4]&http2FlagSettingsAck == 0
-+			c.offset = 0
-+			continue
-+		}
-+		k := min(len(b), c.payload)
-+		if c.isSettings {
-+			c.lower(b[:k])
-+		}
-+		c.payload -= k
-+		b = b[k:]
-+	}
-+	return n, err
-+}
-+
-+// lower handles the next bytes of a SETTINGS payload: a sequence of settings,
-+// each a 2-byte identifier and a 4-byte value. The value is compared with
-+// limit from its first byte on. Up to the first byte that differs, the two are
-+// the same, so a value found to be larger becomes limit by replacing that
-+// byte and those after it, and no byte already handed on has to change.
-+func (c *http2FrameLimitConn) lower(b []byte) {
-+	for i := range b {
-+		switch pos := c.offset % http2SettingLen; pos {
-+		case 0:
-+			c.id = uint16(b[i]) << 8
-+			c.larger, c.decided = false, false
-+		case 1:
-+			c.id |= uint16(b[i])
-+		default:
-+			if c.id != http2SettingMaxFrameSize {
-+				break
-+			}
-+			want := c.limit[pos-2]
-+			if !c.decided && b[i] != want {
-+				c.decided = true
-+				c.larger = b[i] > want
-+			}
-+			if c.larger {
-+				b[i] = want
-+			}
-+		}
-+		c.offset++
-+	}
-+}
-+
-+type http2FrameLimitTLSConn struct {
-+	*http2FrameLimitConn
-+	stater interface{ ConnectionState() gotls.ConnectionState }
-+}
-+
-+func (c *http2FrameLimitTLSConn) ConnectionState() gotls.ConnectionState {
-+	return c.stater.ConnectionState()
++	return conn
 +}
 diff --git a/transport/internet/gfvpn_http2_recvwindow.go b/transport/internet/gfvpn_http2_recvwindow.go
 new file mode 100644
@@ -926,7 +796,7 @@ index 0000000..c2d9534
 +	}
 +}
 diff --git a/transport/internet/http/dialer.go b/transport/internet/http/dialer.go
-index 8a9da0e..a1a3670 100644
+index 8a9da0e..8e40bc9 100644
 --- a/transport/internet/http/dialer.go
 +++ b/transport/internet/http/dialer.go
 @@ -59,6 +59,23 @@ func getHTTPClient(ctx context.Context, dest net.Destination, securityEngine *se
@@ -966,14 +836,13 @@ index 8a9da0e..a1a3670 100644
  			if err != nil {
  				return nil, err
  			}
-@@ -83,9 +104,16 @@ func getHTTPClient(ctx context.Context, dest net.Destination, securityEngine *se
+@@ -83,9 +104,15 @@ func getHTTPClient(ctx context.Context, dest net.Destination, securityEngine *se
  			if protocol != http2.NextProtoTLS {
  				return nil, newError("http2: unexpected ALPN protocol " + protocol + "; want q" + http2.NextProtoTLS).AtError()
  			}
 -			return cn, nil
-+			// #GFVPN: frames no larger than internet.SetHTTP2MaxSendFrameSize
-+			// allows (none set: cn as it is).
-+			return internet.LimitHTTP2SendFrameSize(cn), nil
++			// #GFVPN: through the hook set by internet.SetHTTP2ConnHook, if any.
++			return internet.HookHTTP2Conn(cn), nil
  		},
  	}
 +	// #GFVPN: same transport, with the receive windows set by
@@ -984,7 +853,7 @@ index 8a9da0e..a1a3670 100644
  
  	client := &http.Client{
  		Transport: transport,
-@@ -123,6 +151,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -123,6 +150,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  			httpHeaders.Set(httpHeader.Name, httpHeaderValue)
  		}
  	}
