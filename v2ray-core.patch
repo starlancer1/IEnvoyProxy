@@ -637,6 +637,42 @@ index 70195aa..a53691f 100644
  			Address:        simplifiedServer.Address,
  			UdpEnabled:     simplifiedServer.UdpEnabled,
  			PacketEncoding: simplifiedServer.PacketEncoding,
+diff --git a/transport/internet/gfvpn_http2_conn.go b/transport/internet/gfvpn_http2_conn.go
+new file mode 100644
+index 0000000..53f819d
+--- /dev/null
++++ b/transport/internet/gfvpn_http2_conn.go
+@@ -0,0 +1,30 @@
++package internet
++
++import (
++	"net"
++	"sync/atomic"
++)
++
++// #GFVPN: hook on the connections of the http/2 client transport.
++
++var http2ConnHook atomic.Pointer[func(net.Conn) net.Conn]
++
++// SetHTTP2ConnHook makes every connection dialled afterwards for the http/2
++// client transport pass through hook, which returns the connection to use.
++// nil removes the hook. It is process-wide: all outbounds share it.
++func SetHTTP2ConnHook(hook func(net.Conn) net.Conn) {
++	if hook == nil {
++		http2ConnHook.Store(nil)
++		return
++	}
++	http2ConnHook.Store(&hook)
++}
++
++// HookHTTP2Conn returns conn as the hook set by SetHTTP2ConnHook returns it,
++// or conn itself if none is set.
++func HookHTTP2Conn(conn net.Conn) net.Conn {
++	if hook := http2ConnHook.Load(); hook != nil {
++		return (*hook)(conn)
++	}
++	return conn
++}
 diff --git a/transport/internet/gfvpn_http2_recvwindow.go b/transport/internet/gfvpn_http2_recvwindow.go
 new file mode 100644
 index 0000000..fde86e9
@@ -760,7 +796,7 @@ index 0000000..c2d9534
 +	}
 +}
 diff --git a/transport/internet/http/dialer.go b/transport/internet/http/dialer.go
-index 8a9da0e..f7ab645 100644
+index 8a9da0e..8e40bc9 100644
 --- a/transport/internet/http/dialer.go
 +++ b/transport/internet/http/dialer.go
 @@ -59,6 +59,23 @@ func getHTTPClient(ctx context.Context, dest net.Destination, securityEngine *se
@@ -800,8 +836,13 @@ index 8a9da0e..f7ab645 100644
  			if err != nil {
  				return nil, err
  			}
-@@ -86,6 +107,11 @@ func getHTTPClient(ctx context.Context, dest net.Destination, securityEngine *se
- 			return cn, nil
+@@ -83,9 +104,15 @@ func getHTTPClient(ctx context.Context, dest net.Destination, securityEngine *se
+ 			if protocol != http2.NextProtoTLS {
+ 				return nil, newError("http2: unexpected ALPN protocol " + protocol + "; want q" + http2.NextProtoTLS).AtError()
+ 			}
+-			return cn, nil
++			// #GFVPN: through the hook set by internet.SetHTTP2ConnHook, if any.
++			return internet.HookHTTP2Conn(cn), nil
  		},
  	}
 +	// #GFVPN: same transport, with the receive windows set by
@@ -812,7 +853,7 @@ index 8a9da0e..f7ab645 100644
  
  	client := &http.Client{
  		Transport: transport,
-@@ -123,6 +149,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -123,6 +150,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  			httpHeaders.Set(httpHeader.Name, httpHeaderValue)
  		}
  	}

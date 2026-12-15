@@ -369,7 +369,7 @@ diff -Naur a/transport/internet/splithttp/config.go b/transport/internet/splitht
  	// https://www.rfc-editor.org/rfc/rfc7541.html#appendix-B
 diff -Naur a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
 --- a/transport/internet/splithttp/dialer.go	2026-06-19 08:15:14.939779235 +0000
-+++ b/transport/internet/splithttp/dialer.go	2026-11-19 15:12:58.343308300 +0000
++++ b/transport/internet/splithttp/dialer.go	2026-12-15 15:43:53.874320582 +0000
 @@ -21,13 +21,13 @@
  	"github.com/xtls/xray-core/common/net"
  	"github.com/xtls/xray-core/common/signal/done"
@@ -418,7 +418,7 @@ diff -Naur a/transport/internet/splithttp/dialer.go b/transport/internet/splitht
  			},
  		}
  	} else if httpVersion == "2" {
-@@ -205,13 +211,15 @@
+@@ -205,13 +211,20 @@
  		if keepAlivePeriod < 0 {
  			keepAlivePeriod = 0
  		}
@@ -432,7 +432,12 @@ diff -Naur a/transport/internet/splithttp/dialer.go b/transport/internet/splitht
 +		// SetHTTP2ReceiveWindows (none set: x/net/http2 defaults).
 +		h2Transport := NewHTTP2Transport()
 +		h2Transport.DialTLSContext = func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
-+			return dialContext(ctxInner)
++			conn, err := dialContext(ctxInner)
++			if err != nil {
++				return nil, err
++			}
++			// #GFVPN: through the hook set by SetHTTP2ConnHook, if any.
++			return HookHTTP2Conn(conn), nil
  		}
 +		h2Transport.IdleConnTimeout = net.ConnIdleTimeout
 +		h2Transport.ReadIdleTimeout = keepAlivePeriod
@@ -440,7 +445,7 @@ diff -Naur a/transport/internet/splithttp/dialer.go b/transport/internet/splitht
  	} else {
  		httpDialContext := func(ctxInner context.Context, network string, addr string) (net.Conn, error) {
  			return dialContext(ctxInner)
-@@ -253,6 +261,23 @@
+@@ -253,6 +266,23 @@
  		dest.Network = net.Network_UDP
  	}
  
@@ -464,7 +469,7 @@ diff -Naur a/transport/internet/splithttp/dialer.go b/transport/internet/splitht
  	transportConfiguration := streamSettings.ProtocolSettings.(*Config)
  	var requestURL url.URL
  
-@@ -269,7 +294,7 @@
+@@ -269,7 +299,7 @@
  		requestURL.Host = realityConfig.ServerName
  	}
  	if requestURL.Host == "" {
@@ -473,7 +478,7 @@ diff -Naur a/transport/internet/splithttp/dialer.go b/transport/internet/splitht
  	}
  
  	sessionIdUuid := uuid.New()
-@@ -311,6 +336,24 @@
+@@ -311,6 +341,24 @@
  		if httpVersion2 == "3" {
  			dest2.Network = net.Network_UDP
  		}
@@ -498,7 +503,7 @@ diff -Naur a/transport/internet/splithttp/dialer.go b/transport/internet/splitht
  		if tlsConfig2 != nil || realityConfig2 != nil {
  			requestURL2.Scheme = "https"
  		} else {
-@@ -325,7 +368,7 @@
+@@ -325,7 +373,7 @@
  			requestURL2.Host = realityConfig2.ServerName
  		}
  		if requestURL2.Host == "" {
@@ -507,6 +512,40 @@ diff -Naur a/transport/internet/splithttp/dialer.go b/transport/internet/splitht
  		}
  		requestURL2.Path = config2.GetNormalizedPath() + sessionIdUuid.String()
  		requestURL2.RawQuery = config2.GetNormalizedQuery()
+diff -Naur a/transport/internet/splithttp/gfvpn_http2_conn.go b/transport/internet/splithttp/gfvpn_http2_conn.go
+--- a/transport/internet/splithttp/gfvpn_http2_conn.go	1970-01-01 00:00:00.000000000 +0000
++++ b/transport/internet/splithttp/gfvpn_http2_conn.go	2026-12-15 15:41:59.834908892 +0000
+@@ -0,0 +1,30 @@
++package splithttp
++
++import (
++	"net"
++	"sync/atomic"
++)
++
++// #GFVPN: hook on the connections of the http/2 client transport.
++
++var http2ConnHook atomic.Pointer[func(net.Conn) net.Conn]
++
++// SetHTTP2ConnHook makes every connection dialled afterwards for the http/2
++// client transport pass through hook, which returns the connection to use.
++// nil removes the hook. It is process-wide: all outbounds share it.
++func SetHTTP2ConnHook(hook func(net.Conn) net.Conn) {
++	if hook == nil {
++		http2ConnHook.Store(nil)
++		return
++	}
++	http2ConnHook.Store(&hook)
++}
++
++// HookHTTP2Conn returns conn as the hook set by SetHTTP2ConnHook returns it,
++// or conn itself if none is set.
++func HookHTTP2Conn(conn net.Conn) net.Conn {
++	if hook := http2ConnHook.Load(); hook != nil {
++		return (*hook)(conn)
++	}
++	return conn
++}
 diff -Naur a/transport/internet/splithttp/gfvpn_http2_recvwindow.go b/transport/internet/splithttp/gfvpn_http2_recvwindow.go
 --- a/transport/internet/splithttp/gfvpn_http2_recvwindow.go	1970-01-01 00:00:00.000000000 +0000
 +++ b/transport/internet/splithttp/gfvpn_http2_recvwindow.go	2026-11-19 15:12:06.373777539 +0000
