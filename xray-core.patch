@@ -76,10 +76,10 @@ index 00000000..5b5c836d
 +}
 diff --git a/envoy/xray.go b/envoy/xray.go
 new file mode 100644
-index 00000000..7cdd0335
+index 00000000..560cad10
 --- /dev/null
 +++ b/envoy/xray.go
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,283 @@
 +package xray
 +
 +// copied and modified from main/commands/run.go
@@ -106,6 +106,7 @@ index 00000000..7cdd0335
 +
 +	core "github.com/xtls/xray-core/core"
 +	_ "github.com/xtls/xray-core/main/distro/all"
++	"github.com/xtls/xray-core/transport/internet/tls"
 +)
 +
 +const jsonV5 = "json"
@@ -145,7 +146,7 @@ index 00000000..7cdd0335
 +      }`, clientPort, settings)
 +}
 +
-+func getXrxhConfig(clientPort int, serverAddress, serverPort, xhttpPath, id string, allowInsecure bool, serverName string, hostName string, xhttpMode string, xhttpVersion, socksUser, socksPass string) string {
++func getXrxhConfig(clientPort int, serverAddress, serverPort, xhttpPath, id string, serverName string, hostName string, xhttpMode string, xhttpVersion, socksUser, socksPass string) string {
 +	if xhttpVersion == "h2" {
 +		return fmt.Sprintf(`
 +  {
@@ -158,18 +159,10 @@ index 00000000..7cdd0335
 +      {
 +        "protocol": "vless",
 +        "settings": {
-+          "vnext": [
-+            {
-+              "address": "%s",
-+              "port": %s,
-+              "users": [
-+                {
-+                  "id": "%s",
-+                  "encryption": "none"
-+                }
-+              ]
-+            }
-+          ]
++          "address": "%s",
++          "port": %s,
++          "id": "%s",
++          "encryption": "none"
 +        },
 +        "streamSettings": {
 +          "network": "xhttp",
@@ -189,13 +182,12 @@ index 00000000..7cdd0335
 +          "security": "tls",
 +          "tlsSettings": {
 +            "serverName": "%s",
-+            "allowInsecure": %t,
 +            "alpn": [ "h2", "http/1.1"]
 +          }
 +        }
 +      }
 +    ]
-+  }`, getInbound(clientPort, socksUser, socksPass), serverAddress, serverPort, id, hostName, xhttpPath, xhttpMode, serverName, allowInsecure)
++  }`, getInbound(clientPort, socksUser, socksPass), serverAddress, serverPort, id, hostName, xhttpPath, xhttpMode, serverName)
 +	} else if xhttpVersion == "h3" {
 +		return fmt.Sprintf(`
 +  {
@@ -208,18 +200,10 @@ index 00000000..7cdd0335
 +      {
 +        "protocol": "vless",
 +        "settings": {
-+          "vnext": [
-+            {
-+              "address": "%s",
-+              "port": %s,
-+              "users": [
-+                {
-+                  "id": "%s",
-+                  "encryption": "none"
-+                }
-+              ]
-+            }
-+          ]
++          "address": "%s",
++          "port": %s,
++          "id": "%s",
++          "encryption": "none"
 +        },
 +        "streamSettings": {
 +          "network": "xhttp",
@@ -248,7 +232,6 @@ index 00000000..7cdd0335
 +				"security": "tls",
 +				"tlsSettings": {
 +					"serverName": "%s",
-+					"allowInsecure": %t,
 +					"alpn": ["h2", "http/1.1"]
 +				}
 +			}
@@ -256,7 +239,6 @@ index 00000000..7cdd0335
 +          "security": "tls",
 +          "tlsSettings": {
 +            "serverName": "%s",
-+            "allowInsecure": %t,
 +            "alpn": [
 +			  "h3" //If performance is far below expectations and the log shows "QUIC flood detected", refer to: https://github.com/XTLS/Xray-core/discussions/4197
 +			]
@@ -264,7 +246,7 @@ index 00000000..7cdd0335
 +        }
 +      }
 +    ]
-+  }`, getInbound(clientPort, socksUser, socksPass), serverAddress, serverPort, id, hostName, xhttpPath, xhttpMode, serverAddress, serverPort, hostName, xhttpPath, serverName, allowInsecure, serverName, allowInsecure)
++  }`, getInbound(clientPort, socksUser, socksPass), serverAddress, serverPort, id, hostName, xhttpPath, xhttpMode, serverAddress, serverPort, hostName, xhttpPath, serverName, serverName)
 +	} else {
 +		return ""
 +	}
@@ -356,7 +338,10 @@ index 00000000..7cdd0335
 +		socksPass = cfg.SocksPass
 +	}
 +
-+	server, err := startServer(getXrxhConfig(clientPort, serverAddress, serverPort, xhttpPath, id, allowInsecure, serverName, hostName, xhttpMode, xhttpVersion, socksUser, socksPass))
++	// Xray rejects allowInsecure in JSON. The skip is process-wide, like the
++	// other client hooks, and this process runs one XHTTP client.
++	tls.SetSkipVerify(allowInsecure)
++	server, err := startServer(getXrxhConfig(clientPort, serverAddress, serverPort, xhttpPath, id, serverName, hostName, xhttpMode, xhttpVersion, socksUser, socksPass))
 +	if err != nil {
 +		return err
 +	}
@@ -668,6 +653,38 @@ index 00000000..42670096
 +	if v := e.value(); v != "" {
 +		h.Set(e.name, v)
 +	}
++}
+diff --git a/transport/internet/tls/config.go b/transport/internet/tls/config.go
+index f2105fe0..f0812a62 100644
+--- a/transport/internet/tls/config.go
++++ b/transport/internet/tls/config.go
+@@ -405,6 +405,9 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
+ 	} else {
+ 		randCarrier.PinnedPeerCertSha256 = nil
+ 	}
++	if skipVerify.Load() {
++		config.InsecureSkipVerify = true
++	}
+ 
+ 	for _, opt := range opts {
+ 		opt(config)
+diff --git a/transport/internet/tls/gfvpn_insecure.go b/transport/internet/tls/gfvpn_insecure.go
+new file mode 100644
+index 00000000..b01c22ef
+--- /dev/null
++++ b/transport/internet/tls/gfvpn_insecure.go
+@@ -0,0 +1,12 @@
++package tls
++
++import "sync/atomic"
++
++// skipVerify replaces the removed allowInsecure JSON field. StartXrxh sets it
++// for the one XHTTP client this process runs.
++var skipVerify atomic.Bool
++
++// SetSkipVerify makes the next TLS config skip certificate verification.
++func SetSkipVerify(v bool) {
++	skipVerify.Store(v)
 +}
 diff --git a/transport/internet/websocket/dialer.go b/transport/internet/websocket/dialer.go
 index bc100998..1cccc7b0 100644
