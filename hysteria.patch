@@ -1,50 +1,28 @@
 diff --git a/app/cmd/client.go b/app/cmd/client.go
-index 65bc7e0..75b06f7 100644
+index f07164a..0c1164b 100644
 --- a/app/cmd/client.go
 +++ b/app/cmd/client.go
-@@ -14,6 +14,8 @@ import (
- 	"slices"
+@@ -19,6 +19,7 @@ import (
  	"strconv"
  	"strings"
-+	"sync"
+ 	"sync"
 +	"sync/atomic"
  	"syscall"
  	"time"
  
-@@ -39,7 +41,9 @@ import (
+@@ -53,7 +54,9 @@ var defaultRealmSTUNServers = []string{
  
  // Client flags
  var (
 -	showQR bool
 +	showQR                bool
-+	socks5ServerInstances map[string]*socks5.Server // Track instances by listen address (using pointers)
-+	socks5ServerMutex     sync.RWMutex              // Protect the instances map
++	socks5ServerInstances map[string]*socks5.Server // Track instances by listen address
++	socks5ServerMutex     sync.RWMutex
  )
  
  var clientCmd = &cobra.Command{
-@@ -227,12 +231,18 @@ func (c *clientConfig) fillConnFactory(hyConfig *client.Config) error {
- 	case "", "udp":
- 		if hyConfig.ServerAddr.Network() == "udphop" {
- 			hopAddr := hyConfig.ServerAddr.(*udphop.UDPHopAddr)
-+			listenUDP := so.ListenUDP
-+			if hopAddr.IP != nil && hopAddr.IP.To4() == nil {
-+				listenUDP = func() (net.PacketConn, error) {
-+					return so.ListenUDPTo(&net.UDPAddr{IP: hopAddr.IP})
-+				}
-+			}
- 			newFunc = func(addr net.Addr) (net.PacketConn, error) {
--				return udphop.NewUDPHopPacketConn(hopAddr, c.Transport.UDP.HopInterval, so.ListenUDP)
-+				return udphop.NewUDPHopPacketConn(hopAddr, c.Transport.UDP.HopInterval, listenUDP)
- 			}
- 		} else {
- 			newFunc = func(addr net.Addr) (net.PacketConn, error) {
--				return so.ListenUDP()
-+				return so.ListenUDPTo(addr)
- 			}
- 		}
- 	default:
-@@ -259,8 +269,28 @@ func (c *clientConfig) fillConnFactory(hyConfig *client.Config) error {
- 	return nil
+@@ -379,8 +382,28 @@ func (c clientConfigTransportUDP) hopIntervalConfig() (udphop.HopIntervalConfig,
+ 	}, nil
  }
  
 +// #GFVPN: optional suffix appended to the auth string of every client.
@@ -72,34 +50,39 @@ index 65bc7e0..75b06f7 100644
  	return nil
  }
  
-@@ -445,13 +475,22 @@ func runClient(cmd *cobra.Command, args []string) {
- 	logger.Info("client mode")
+@@ -841,15 +864,26 @@ func runClientCmd(cmd *cobra.Command, args []string) {
  
- 	if err := viper.ReadInConfig(); err != nil {
+ func runClient(v *viper.Viper) {
+ 	if err := v.ReadInConfig(); err != nil {
 -		logger.Fatal("failed to read client config", zap.Error(err))
 +		logger.Error("failed to read client config", zap.Error(err))
++		return
  	}
-+
  	var config clientConfig
- 	if err := viper.Unmarshal(&config); err != nil {
+ 	if err := v.Unmarshal(&config); err != nil {
 -		logger.Fatal("failed to parse client config", zap.Error(err))
 +		logger.Error("failed to parse client config", zap.Error(err))
++		return
  	}
- 
 +	runClientWithConfig(config)
 +}
-+
+ 
 +// runClientWithConfig runs the Hysteria client from an already-parsed config.
-+// Used by the CLI path (after global viper load) and by Start() (after an
-+// isolated in-memory viper.New() load) so concurrent in-process Starts do not
-+// share config state.
++// Used by the CLI path (after viper load) and by Start() (after an isolated
++// in-memory viper.New() load) so concurrent in-process Starts do not share
++// config state. Errors are logged and returned: logger.Fatal would exit the
++// process, which an in-process client must not do.
 +func runClientWithConfig(config clientConfig) {
- 	c, err := client.NewReconnectableClient(
- 		config.Config,
- 		func(c client.Client, info *client.HandshakeInfo, count int) {
-@@ -465,7 +504,8 @@ func runClient(cmd *cobra.Command, args []string) {
- 			}
- 		}, config.Lazy)
+ 	if err := config.validateMimic(); err != nil {
+-		logger.Fatal("failed to load client config", zap.Error(err))
++		logger.Error("failed to load client config", zap.Error(err))
++		return
+ 	}
+ 	mimicInst := config.startMimic()
+ 	defer mimicInst.Close()
+@@ -868,7 +902,8 @@ func runClient(v *viper.Viper) {
+ 		}, config.Lazy,
+ 	)
  	if err != nil {
 -		logger.Fatal("failed to initialize client", zap.Error(err))
 +		logger.Error("failed to initialize client", zap.Error(err))
@@ -107,9 +90,26 @@ index 65bc7e0..75b06f7 100644
  	}
  	defer c.Close()
  
-@@ -536,14 +576,35 @@ func runClient(cmd *cobra.Command, args []string) {
+@@ -921,8 +956,8 @@ func runClient(v *viper.Viper) {
+ 	if config.TUN != nil {
+ 		tunServer, err = newTUNServer(*config.TUN, c)
+ 		if err != nil {
+-			_ = c.Close()
+-			logger.Fatal("failed to load client config", zap.Error(err))
++			logger.Error("failed to load client config", zap.Error(err))
++			return
+ 		}
+ 		// The TUN adds routes and rules to the system, remove them on exit
+ 		defer tunServer.Close()
+@@ -948,16 +983,12 @@ func runClient(v *viper.Viper) {
+ 		if r.OK {
+ 			logger.Info(r.Msg)
  		} else {
- 			_ = c.Close() // Close the client here as Fatal will exit the program without running defer
+-			// Close these here as Fatal will exit the program without running defer
+-			if tunServer != nil {
+-				_ = tunServer.Close()
+-			}
+-			_ = c.Close()
  			if r.Err != nil {
 -				logger.Fatal(r.Msg, zap.Error(r.Err))
 +				logger.Error(r.Msg, zap.Error(r.Err))
@@ -117,12 +117,26 @@ index 65bc7e0..75b06f7 100644
 -				logger.Fatal(r.Msg)
 +				logger.Error(r.Msg)
  			}
++			return
  		}
  	}
  }
+@@ -1030,9 +1061,37 @@ func clientSOCKS5(config socks5Config, c client.Client) error {
+ 		EventLogger: &socks5Logger{},
+ 	}
+ 	logger.Info("SOCKS5 server listening", zap.String("addr", config.Listen))
++
++	socks5ServerMutex.Lock()
++	if socks5ServerInstances == nil {
++		socks5ServerInstances = make(map[string]*socks5.Server)
++	}
++	socks5ServerInstances[config.Listen] = &s
++	socks5ServerMutex.Unlock()
++
+ 	return s.Serve(l)
+ }
  
 +func stopClient() {
-+	// Stop all instances for backwards compatibility
 +	socks5ServerMutex.Lock()
 +	defer socks5ServerMutex.Unlock()
 +	for listenAddr, server := range socks5ServerInstances {
@@ -142,71 +156,11 @@ index 65bc7e0..75b06f7 100644
 +	}
 +}
 +
- type clientModeRunner struct {
- 	ModeMap map[string]func() error
- }
-@@ -612,6 +673,15 @@ func clientSOCKS5(config socks5Config, c client.Client) error {
- 		EventLogger: &socks5Logger{},
- 	}
- 	logger.Info("SOCKS5 server listening", zap.String("addr", config.Listen))
-+
-+	// Store the server instance by listen address
-+	socks5ServerMutex.Lock()
-+	if socks5ServerInstances == nil {
-+		socks5ServerInstances = make(map[string]*socks5.Server)
-+	}
-+	socks5ServerInstances[config.Listen] = &s
-+	socks5ServerMutex.Unlock()
-+
- 	return s.Serve(l)
- }
- 
-diff --git a/app/cmd/ping.go b/app/cmd/ping.go
-index db45052..ca802c1 100644
---- a/app/cmd/ping.go
-+++ b/app/cmd/ping.go
-@@ -26,25 +26,25 @@ func runPing(cmd *cobra.Command, args []string) {
- 	logger.Info("ping mode")
- 
- 	if len(args) != 1 {
--		logger.Fatal("must specify one and only one address")
-+		logger.Error("must specify one and only one address")
- 	}
- 	addr := args[0]
- 
- 	if err := viper.ReadInConfig(); err != nil {
--		logger.Fatal("failed to read client config", zap.Error(err))
-+		logger.Error("failed to read client config", zap.Error(err))
- 	}
- 	var config clientConfig
- 	if err := viper.Unmarshal(&config); err != nil {
--		logger.Fatal("failed to parse client config", zap.Error(err))
-+		logger.Error("failed to parse client config", zap.Error(err))
- 	}
- 	hyConfig, err := config.Config()
- 	if err != nil {
--		logger.Fatal("failed to load client config", zap.Error(err))
-+		logger.Error("failed to load client config", zap.Error(err))
- 	}
- 
- 	c, info, err := client.NewClient(hyConfig)
- 	if err != nil {
--		logger.Fatal("failed to initialize client", zap.Error(err))
-+		logger.Error("failed to initialize client", zap.Error(err))
- 	}
- 	defer c.Close()
- 	logger.Info("connected to server",
-@@ -55,7 +55,7 @@ func runPing(cmd *cobra.Command, args []string) {
- 	start := time.Now()
- 	conn, err := c.TCP(addr)
- 	if err != nil {
--		logger.Fatal("failed to connect", zap.Error(err), zap.String("time", time.Since(start).String()))
-+		logger.Error("failed to connect", zap.Error(err), zap.String("time", time.Since(start).String()))
- 	}
- 	defer conn.Close()
- 
+ func clientHTTP(config httpConfig, c client.Client) error {
+ 	if config.Listen == "" {
+ 		return configError{Field: "listen", Err: errors.New("listen address is empty")}
 diff --git a/app/cmd/root.go b/app/cmd/root.go
-index 13f9705..8c13bf0 100644
+index db70a57..b38aec2 100644
 --- a/app/cmd/root.go
 +++ b/app/cmd/root.go
 @@ -1,10 +1,12 @@
@@ -222,7 +176,7 @@ index 13f9705..8c13bf0 100644
  
  	"github.com/spf13/cobra"
  	"github.com/spf13/viper"
-@@ -105,6 +107,54 @@ func Execute() {
+@@ -108,6 +110,54 @@ func Execute() {
  	}
  }
  
@@ -277,7 +231,7 @@ index 13f9705..8c13bf0 100644
  func init() {
  	initFlags()
  	cobra.MousetrapHelpText = "" // Disable the mousetrap so Windows users can run the exe directly by double-clicking
-@@ -136,12 +186,12 @@ func initLogger() {
+@@ -140,12 +190,12 @@ func initLogger() {
  	level, ok := logLevelMap[strings.ToLower(logLevel)]
  	if !ok {
  		fmt.Printf("unsupported log level: %s\n", logLevel)
@@ -292,7 +246,7 @@ index 13f9705..8c13bf0 100644
  	}
  	c := zap.Config{
  		Level:             zap.NewAtomicLevelAt(level),
-@@ -156,7 +206,7 @@ func initLogger() {
+@@ -160,7 +210,7 @@ func initLogger() {
  	logger, err = c.Build()
  	if err != nil {
  		fmt.Printf("failed to initialize logger: %s\n", err)
@@ -301,193 +255,19 @@ index 13f9705..8c13bf0 100644
  	}
  }
  
-diff --git a/app/cmd/server.go b/app/cmd/server.go
-index a2aa9a4..9c8e15e 100644
---- a/app/cmd/server.go
-+++ b/app/cmd/server.go
-@@ -922,20 +922,20 @@ func runServer(cmd *cobra.Command, args []string) {
- 	logger.Info("server mode")
- 
- 	if err := viper.ReadInConfig(); err != nil {
--		logger.Fatal("failed to read server config", zap.Error(err))
-+		logger.Error("failed to read server config", zap.Error(err))
- 	}
- 	var config serverConfig
- 	if err := viper.Unmarshal(&config); err != nil {
--		logger.Fatal("failed to parse server config", zap.Error(err))
-+		logger.Error("failed to parse server config", zap.Error(err))
- 	}
- 	hyConfig, err := config.Config()
- 	if err != nil {
--		logger.Fatal("failed to load server config", zap.Error(err))
-+		logger.Error("failed to load server config", zap.Error(err))
- 	}
- 
- 	s, err := server.NewServer(hyConfig)
- 	if err != nil {
--		logger.Fatal("failed to initialize server", zap.Error(err))
-+		logger.Error("failed to initialize server", zap.Error(err))
- 	}
- 	if config.Listen != "" {
- 		logger.Info("server up and running", zap.String("listen", config.Listen))
-@@ -948,14 +948,14 @@ func runServer(cmd *cobra.Command, args []string) {
- 	}
- 
- 	if err := s.Serve(); err != nil {
--		logger.Fatal("failed to serve", zap.Error(err))
-+		logger.Error("failed to serve", zap.Error(err))
- 	}
- }
- 
- func runTrafficStatsServer(listen string, handler http.Handler) {
- 	logger.Info("traffic stats server up and running", zap.String("listen", listen))
- 	if err := correctnet.HTTPListenAndServe(listen, handler); err != nil {
--		logger.Fatal("failed to serve traffic stats", zap.Error(err))
-+		logger.Error("failed to serve traffic stats", zap.Error(err))
- 	}
- }
- 
-@@ -975,7 +975,7 @@ func runMasqTCPServer(s *masq.MasqTCPServer, httpAddr, httpsAddr string) {
- 	}
- 	err := <-errChan
- 	if err != nil {
--		logger.Fatal("failed to serve masquerade HTTP(S)", zap.Error(err))
-+		logger.Error("failed to serve masquerade HTTP(S)", zap.Error(err))
- 	}
- }
- 
-diff --git a/app/cmd/speedtest.go b/app/cmd/speedtest.go
-index f5c37fb..0165d9d 100644
---- a/app/cmd/speedtest.go
-+++ b/app/cmd/speedtest.go
-@@ -51,20 +51,20 @@ func runSpeedtest(cmd *cobra.Command, args []string) {
- 	logger.Info("speed test mode")
- 
- 	if err := viper.ReadInConfig(); err != nil {
--		logger.Fatal("failed to read client config", zap.Error(err))
-+		logger.Error("failed to read client config", zap.Error(err))
- 	}
- 	var config clientConfig
- 	if err := viper.Unmarshal(&config); err != nil {
--		logger.Fatal("failed to parse client config", zap.Error(err))
-+		logger.Error("failed to parse client config", zap.Error(err))
- 	}
- 	hyConfig, err := config.Config()
- 	if err != nil {
--		logger.Fatal("failed to load client config", zap.Error(err))
-+		logger.Error("failed to load client config", zap.Error(err))
- 	}
- 
- 	c, info, err := client.NewClient(hyConfig)
- 	if err != nil {
--		logger.Fatal("failed to initialize client", zap.Error(err))
-+		logger.Error("failed to initialize client", zap.Error(err))
- 	}
- 	defer c.Close()
- 	logger.Info("connected to server",
-@@ -99,9 +99,9 @@ func runDownloadTest(c client.Client) {
- 	downConn, err := c.TCP(speedtestAddr)
- 	if err != nil {
- 		if errors.As(err, &hyErrors.DialError{}) {
--			logger.Fatal("failed to connect (server may not support speed test)", zap.Error(err))
-+			logger.Error("failed to connect (server may not support speed test)", zap.Error(err))
- 		} else {
--			logger.Fatal("failed to connect", zap.Error(err))
-+			logger.Error("failed to connect", zap.Error(err))
- 		}
- 	}
- 	defer downConn.Close()
-@@ -122,7 +122,7 @@ func runDownloadTest(c client.Client) {
- 		}
- 	})
- 	if err != nil {
--		logger.Fatal("download test failed", zap.Error(err))
-+		logger.Error("download test failed", zap.Error(err))
- 	}
- 	logger.Info("download test complete")
- }
-@@ -132,9 +132,9 @@ func runUploadTest(c client.Client) {
- 	upConn, err := c.TCP(speedtestAddr)
- 	if err != nil {
- 		if errors.As(err, &hyErrors.DialError{}) {
--			logger.Fatal("failed to connect (server may not support speed test)", zap.Error(err))
-+			logger.Error("failed to connect (server may not support speed test)", zap.Error(err))
- 		} else {
--			logger.Fatal("failed to connect", zap.Error(err))
-+			logger.Error("failed to connect", zap.Error(err))
- 		}
- 	}
- 	defer upConn.Close()
-@@ -155,7 +155,7 @@ func runUploadTest(c client.Client) {
- 		}
- 	})
- 	if err != nil {
--		logger.Fatal("upload test failed", zap.Error(err))
-+		logger.Error("upload test failed", zap.Error(err))
- 	}
- 	logger.Info("upload test complete")
- }
-diff --git a/app/cmd/update.go b/app/cmd/update.go
-index 11eadd0..43f8d86 100644
---- a/app/cmd/update.go
-+++ b/app/cmd/update.go
-@@ -37,7 +37,7 @@ func runCheckUpdate(cmd *cobra.Command, args []string) {
- 	checker := utils.NewServerUpdateChecker(appVersion, appPlatform, appArch, appType)
- 	resp, err := checker.Check()
- 	if err != nil {
--		logger.Fatal("failed to check for updates", zap.Error(err))
-+		logger.Error("failed to check for updates", zap.Error(err))
- 	}
- 	if resp.HasUpdate {
- 		logger.Info("update available",
-diff --git a/app/internal/sockopts/sockopts.go b/app/internal/sockopts/sockopts.go
-index 14ee0c0..4535f7f 100644
---- a/app/internal/sockopts/sockopts.go
-+++ b/app/internal/sockopts/sockopts.go
-@@ -39,8 +39,27 @@ func (e *UnsupportedError) Error() string {
- 	return fmt.Sprintf("%s is not supported on this platform", e.Field)
- }
- 
--func (o *SocketOptions) ListenUDP() (uconn net.PacketConn, err error) {
--	uconn, err = net.ListenUDP("udp", nil)
-+func (o *SocketOptions) ListenUDP() (net.PacketConn, error) {
-+	return o.listenUDP("udp")
-+}
-+
-+// ListenUDPTo binds a UDP socket in the address family of dest.
-+// net.ListenUDP("udp", nil) is often IPv4-only on Android/iOS, which
-+// makes QUIC to an IPv6 Hysteria server fail. IPv6 destinations therefore
-+// use "udp6", matching extras/outbounds/ob_direct.go.
-+func (o *SocketOptions) ListenUDPTo(dest net.Addr) (net.PacketConn, error) {
-+	return o.listenUDP(udpNetworkForAddr(dest))
-+}
-+
-+func udpNetworkForAddr(addr net.Addr) string {
-+	if u, ok := addr.(*net.UDPAddr); ok && u.IP != nil && u.IP.To4() == nil {
-+		return "udp6"
-+	}
-+	return "udp"
-+}
-+
-+func (o *SocketOptions) listenUDP(network string) (uconn net.PacketConn, err error) {
-+	uconn, err = net.ListenUDP(network, nil)
- 	if err != nil {
- 		return
- 	}
 diff --git a/app/internal/socks5/server.go b/app/internal/socks5/server.go
-index 0fc7de6..7a00aec 100644
+index 0fc7de6..95a4af0 100644
 --- a/app/internal/socks5/server.go
 +++ b/app/internal/socks5/server.go
-@@ -7,6 +7,8 @@ import (
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/binary"
+ 	"io"
+ 	"net"
++	"sync"
  
  	"github.com/txthinking/socks5"
  
-+	"sync"
-+
- 	"github.com/apernet/hysteria/core/v2/client"
- )
- 
-@@ -18,6 +20,10 @@ type Server struct {
+@@ -18,6 +19,10 @@ type Server struct {
  	AuthFunc    func(username, password string) bool // nil = no authentication
  	DisableUDP  bool
  	EventLogger EventLogger
@@ -498,7 +278,7 @@ index 0fc7de6..7a00aec 100644
  }
  
  type EventLogger interface {
-@@ -28,15 +34,44 @@ type EventLogger interface {
+@@ -28,15 +33,43 @@ type EventLogger interface {
  }
  
  func (s *Server) Serve(listener net.Listener) error {
@@ -518,12 +298,11 @@ index 0fc7de6..7a00aec 100644
 +
  		conn, err := listener.Accept()
  		if err != nil {
-+			// Check if error is due to stopping
 +			s.mu.Lock()
 +			stopping := s.stop
 +			s.mu.Unlock()
 +			if stopping {
-+				return nil // Clean exit when stopped
++				return nil
 +			}
  			return err
  		}
@@ -535,7 +314,7 @@ index 0fc7de6..7a00aec 100644
 +	s.mu.Lock()
 +	s.stop = true
 +	if s.listener != nil {
-+		_ = s.listener.Close() // Force immediate closure
++		_ = s.listener.Close()
 +	}
 +	s.mu.Unlock()
 +}
@@ -543,65 +322,6 @@ index 0fc7de6..7a00aec 100644
  func (s *Server) dispatch(conn net.Conn) {
  	ok, _ := s.negotiate(conn)
  	if !ok {
-diff --git a/app/internal/tun/server.go b/app/internal/tun/server.go
-index a999051..76e9c8c 100644
---- a/app/internal/tun/server.go
-+++ b/app/internal/tun/server.go
-@@ -217,6 +217,10 @@ type interfaceFinder struct{}
- 
- var _ control.InterfaceFinder = (*interfaceFinder)(nil)
- 
-+func (f *interfaceFinder) Update() error {
-+	return nil
-+}
-+
- func (f *interfaceFinder) InterfaceIndexByName(name string) (int, error) {
- 	ifce, err := net.InterfaceByName(name)
- 	if err != nil {
-@@ -225,6 +229,43 @@ func (f *interfaceFinder) InterfaceIndexByName(name string) (int, error) {
- 	return ifce.Index, nil
- }
- 
-+func (f *interfaceFinder) InterfaceByAddr(addr netip.Addr) (*control.Interface, error) {
-+	ifces, err := net.Interfaces()
-+	if err != nil {
-+		return nil, err
-+	}
-+	for _, ifce := range ifces {
-+		addrs, err := ifce.Addrs()
-+		if err != nil {
-+			continue
-+		}
-+		for _, a := range addrs {
-+			if ip, ok := a.(*net.IPNet); ok && ip.IP.Equal(addr.AsSlice()) {
-+				return &control.Interface{
-+					Index: ifce.Index,
-+					Name:  ifce.Name,
-+				}, nil
-+			}
-+		}
-+	}
-+	return nil, fmt.Errorf("no interface found for address %s", addr)
-+}
-+
-+func (f *interfaceFinder) Interfaces() []control.Interface {
-+	ifces, err := net.Interfaces()
-+	if err != nil {
-+		return nil
-+	}
-+	result := make([]control.Interface, len(ifces))
-+	for i, ifce := range ifces {
-+		result[i] = control.Interface{
-+			Index: ifce.Index,
-+			Name:  ifce.Name,
-+		}
-+	}
-+	return result
-+}
-+
- func (f *interfaceFinder) InterfaceNameByIndex(index int) (string, error) {
- 	ifce, err := net.InterfaceByIndex(index)
- 	if err != nil {
 diff --git a/app/main.go b/app/main.go
 index 81d8168..5276507 100644
 --- a/app/main.go
