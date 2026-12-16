@@ -85,11 +85,15 @@ done
 echo "Done renaming proto files"
 echo "Now regenerating all .pb.go files..."
 
-# Regenerate all protobuf files
+# Xray's protos use proto3 optional. protoc before 3.15 rejects that unless
+# this flag is set. Later protoc still accepts the flag and ignores it.
+# pipefail so a protoc error stops the script; the while loop is in a pipeline.
+set -o pipefail
 find . -name "xray_*.proto" -type f | while read proto_file; do
     echo "Generating: $proto_file"
-    protoc --go_out=paths=source_relative:. --go-grpc_out=paths=source_relative:. "$proto_file"
+    protoc --experimental_allow_proto3_optional --go_out=paths=source_relative:. --go-grpc_out=paths=source_relative:. "$proto_file"
 done
+set +o pipefail
 
 echo "Renaming .pb.go files back to original names..."
 
