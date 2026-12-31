@@ -157,6 +157,8 @@ index 0000000..d4016fd
 +//
 +// Auth cannot be expressed in jsonv5 simplified socks settings (no auth/accounts
 +// fields). Call applyForcedSocksAuth before startServer instead.
++// Sniffing stays off: destOverride would replace the address the client
++// already resolved with a name the server looks up again.
 +func getInbound(clientPort int) string {
 +	return fmt.Sprintf(`
 +      {
@@ -164,8 +166,7 @@ index 0000000..d4016fd
 +        "port": %d,
 +        "protocol": "socks",
 +        "sniffing": {
-+          "enabled": true,
-+          "destOverride": ["http", "tls"]
++          "enabled": false
 +        },
 +        "settings": {
 +          "address": "127.0.0.1",
