@@ -79,7 +79,7 @@ new file mode 100644
 index 00000000..9abcdedb
 --- /dev/null
 +++ b/envoy/xray.go
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,283 @@
 +package xray
 +
 +// copied and modified from main/commands/run.go
@@ -119,6 +119,8 @@ index 00000000..9abcdedb
 +//
 +// Always binds 127.0.0.1 (never AnyIP) and disables classic SOCKS UDP ASSOCIATE
 +// so local/LAN scanners cannot abuse the inbound.
++// Sniffing stays off: destOverride would replace the address the client
++// already resolved with a name the server looks up again.
 +func getInbound(clientPort int, socksUser, socksPass string) string {
 +	var settings string
 +	if socksUser != "" && socksPass != "" {
@@ -138,8 +140,7 @@ index 00000000..9abcdedb
 +        "port": %d,
 +        "protocol": "socks",
 +        "sniffing": {
-+          "enabled": true,
-+          "destOverride": ["http", "tls"]
++          "enabled": false
 +        },
 +        "settings": %s
 +      }`, clientPort, settings)
