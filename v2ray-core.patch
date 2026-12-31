@@ -111,7 +111,7 @@ new file mode 100644
 index 0000000..d4016fd
 --- /dev/null
 +++ b/envoy/v2ray.go
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,467 @@
 +package v2ray
 +
 +// copied and modified from main/commands/run.go

@@ -79,7 +79,7 @@ new file mode 100644
 index 00000000..9abcdedb
 --- /dev/null
 +++ b/envoy/xray.go
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,283 @@
 +package xray
 +
 +// copied and modified from main/commands/run.go
